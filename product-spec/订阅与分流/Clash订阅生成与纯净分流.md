@@ -2,7 +2,7 @@
 
 ## 1. 业务规则（当前生效）
 
-- **固定订阅链接动态生效**：每条订阅绑定一组通用节点（`node_ids`）、协议白名单（`protocols`，空数组代表允许全部受支持协议：`hysteria2`、`vless`、`socks5`、`http`、`https`）及可选专属服务分流（`routes`）。增删节点、启停节点或修改订阅选择后，客户端刷新同一条订阅 URL 即可获得最新配置；节点短暂心跳超时离线不会自动将其从订阅中剔除，避免链路抖动引发配置震荡；空节点集合仍输出合法的 `DIRECT` 兜底 YAML。
+- **固定订阅链接动态生效**：每条订阅绑定一组通用节点（`node_ids`）、默认协议白名单（`protocols`，空数组代表允许全部受支持协议：`hysteria2`、`vless`、`socks5`、`http`、`https`）、可选的单节点协议覆盖映射（`node_protocols`，以节点 ID 为键指定该节点在本订阅内允许导出的非空协议白名单；未配置该键的节点回退到默认 `protocols`，已配置的节点优先级高于默认 `protocols`）及可选专属服务分流（`routes`）。增删节点、启停节点或修改订阅选择后，客户端刷新同一条订阅 URL 即可获得最新配置；节点短暂心跳超时离线不会自动将其从订阅中剔除，避免链路抖动引发配置震荡；执行删除或拉黑节点时，管理端同步从所有订阅的 `node_ids`、`node_protocols` 与 `routes` 中清除该节点引用；空节点集合仍输出合法的 `DIRECT` 兜底 YAML。
 - **客户端目标内核与安全参数**：生成配置面向 `mihomo` / Clash Meta：
   - `hysteria2` 强制输出 `fingerprint`（服务端证书 SHA-256 固定指纹），不开启跳过证书校验。
   - `vless` 采用 TCP + REALITY（`xtls-rprx-vision`、公钥 `public-key` 与 `short-id`）。
@@ -27,5 +27,5 @@
 
 ## 3. 模块红线
 
-- 开启 `custom: true` 的专属分流组（Claude / ChatGPT / Google）在所绑定节点全部停用、删除或不可用时，**必须严格落入 `REJECT` 阻断**，严禁回退到通用 `🌍 代理` 池（可能含非纯净 IP）或 `DIRECT`（直接暴露用户真实本地 IP 导致封号）。
+- 开启 `custom: true` 的专属分流组（Claude / ChatGPT / Google）在所绑定节点全部停用、删除、不可用或被 `node_protocols` 过滤后无可用端点时，**必须严格落入 `REJECT` 阻断**，严禁回退到通用 `🌍 代理` 池（可能含非纯净 IP）或 `DIRECT`（直接暴露用户真实本地 IP 导致封号）。
 - 撤销或轮换订阅 URL 仅阻止后续再次拉取配置，不能将其向用户表述为“已吊销客户端本地已下载的代理连接密码”。
