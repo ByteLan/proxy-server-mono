@@ -74,7 +74,7 @@ func Open(dir, key string) (*Store, error) {
 	}
 	db.SetMaxOpenConns(1)
 	fail := func(err error) (*Store, error) { db.Close(); return nil, err }
-	for _, q := range []string{"PRAGMA journal_mode=WAL", "PRAGMA busy_timeout=5000", "PRAGMA foreign_keys=ON", "PRAGMA cache_size=-4096", `CREATE TABLE IF NOT EXISTS nodes(id TEXT PRIMARY KEY,name TEXT NOT NULL,os TEXT NOT NULL,arch TEXT NOT NULL,version TEXT NOT NULL,enabled INTEGER NOT NULL DEFAULT 1,last_seen INTEGER NOT NULL,config_hash TEXT NOT NULL DEFAULT '',cores TEXT NOT NULL DEFAULT '[]',endpoints BLOB NOT NULL,token_hash TEXT NOT NULL UNIQUE)`, `CREATE TABLE IF NOT EXISTS revoked_nodes(id TEXT PRIMARY KEY,name TEXT NOT NULL DEFAULT '',server TEXT NOT NULL DEFAULT '',os TEXT NOT NULL DEFAULT '',arch TEXT NOT NULL DEFAULT '',version TEXT NOT NULL DEFAULT '',blocked_at INTEGER NOT NULL DEFAULT 0)`, `CREATE TABLE IF NOT EXISTS subscriptions(id TEXT PRIMARY KEY,name TEXT NOT NULL,node_ids TEXT NOT NULL,protocols TEXT NOT NULL,routes TEXT NOT NULL DEFAULT '{}',enabled INTEGER NOT NULL,token_hash TEXT NOT NULL UNIQUE,token_enc BLOB,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL)`} {
+	for _, q := range []string{"PRAGMA journal_mode=WAL", "PRAGMA busy_timeout=5000", "PRAGMA foreign_keys=ON", "PRAGMA cache_size=-4096", `CREATE TABLE IF NOT EXISTS nodes(id TEXT PRIMARY KEY,name TEXT NOT NULL,os TEXT NOT NULL,arch TEXT NOT NULL,version TEXT NOT NULL,enabled INTEGER NOT NULL DEFAULT 1,last_seen INTEGER NOT NULL,config_hash TEXT NOT NULL DEFAULT '',cores TEXT NOT NULL DEFAULT '[]',endpoints BLOB NOT NULL,token_hash TEXT NOT NULL UNIQUE)`, `CREATE TABLE IF NOT EXISTS revoked_nodes(id TEXT PRIMARY KEY,name TEXT NOT NULL DEFAULT '',server TEXT NOT NULL DEFAULT '',os TEXT NOT NULL DEFAULT '',arch TEXT NOT NULL DEFAULT '',version TEXT NOT NULL DEFAULT '',blocked_at INTEGER NOT NULL DEFAULT 0)`, `CREATE TABLE IF NOT EXISTS subscriptions(id TEXT PRIMARY KEY,name TEXT NOT NULL,node_ids TEXT NOT NULL,protocols TEXT NOT NULL,node_protocols TEXT NOT NULL DEFAULT '{}',routes TEXT NOT NULL DEFAULT '{}',enabled INTEGER NOT NULL,token_hash TEXT NOT NULL UNIQUE,token_enc BLOB,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL)`} {
 		if _, err = db.Exec(q); err != nil {
 			return fail(err)
 		}
@@ -237,18 +237,19 @@ func (s *Store) patchNode(id, name string, enabled bool) (bool, error) {
 	return n > 0, nil
 }
 func purgeNodeFromSubscriptions(tx *sql.Tx, id string) error {
-	rows, err := tx.Query(`SELECT id,node_ids,routes FROM subscriptions`)
+	rows, err := tx.Query(`SELECT id,node_ids,node_protocols,routes FROM subscriptions`)
 	if err != nil {
 		return err
 	}
 	type subUpdate struct {
-		nodes  string
-		routes string
+		nodes         string
+		nodeProtocols string
+		routes        string
 	}
 	updates := map[string]subUpdate{}
 	for rows.Next() {
-		var sid, rawNodes, rawRoutes string
-		if err = rows.Scan(&sid, &rawNodes, &rawRoutes); err != nil {
+		var sid, rawNodes, rawNodeProtocols, rawRoutes string
+		if err = rows.Scan(&sid, &rawNodes, &rawNodeProtocols, &rawRoutes); err != nil {
 			rows.Close()
 			return err
 		}
@@ -256,6 +257,13 @@ func purgeNodeFromSubscriptions(tx *sql.Tx, id string) error {
 		if err = json.Unmarshal([]byte(rawNodes), &ids); err != nil {
 			rows.Close()
 			return err
+		}
+		var nodeProtocols map[string][]string
+		if rawNodeProtocols != "" {
+			if err = json.Unmarshal([]byte(rawNodeProtocols), &nodeProtocols); err != nil {
+				rows.Close()
+				return err
+			}
 		}
 		var routes model.SiteRoutes
 		if rawRoutes != "" {
@@ -265,13 +273,16 @@ func purgeNodeFromSubscriptions(tx *sql.Tx, id string) error {
 			}
 		}
 		ids = removeID(ids, id)
+		delete(nodeProtocols, id)
+		normalizeNodeProtocols(&nodeProtocols)
 		routes.Claude.NodeIDs = removeID(routes.Claude.NodeIDs, id)
 		routes.ChatGPT.NodeIDs = removeID(routes.ChatGPT.NodeIDs, id)
 		routes.Google.NodeIDs = removeID(routes.Google.NodeIDs, id)
 		normalizeRoutes(&routes)
 		nb, _ := json.Marshal(ids)
+		npb, _ := json.Marshal(nodeProtocols)
 		rb, _ := json.Marshal(routes)
-		updates[sid] = subUpdate{nodes: string(nb), routes: string(rb)}
+		updates[sid] = subUpdate{nodes: string(nb), nodeProtocols: string(npb), routes: string(rb)}
 	}
 	err = rows.Err()
 	rows.Close()
@@ -280,7 +291,7 @@ func purgeNodeFromSubscriptions(tx *sql.Tx, id string) error {
 	}
 	now := time.Now().Unix()
 	for sid, u := range updates {
-		if _, err = tx.Exec(`UPDATE subscriptions SET node_ids=?,routes=?,updated_at=? WHERE id=?`, u.nodes, u.routes, now, sid); err != nil {
+		if _, err = tx.Exec(`UPDATE subscriptions SET node_ids=?,node_protocols=?,routes=?,updated_at=? WHERE id=?`, u.nodes, u.nodeProtocols, u.routes, now, sid); err != nil {
 			return err
 		}
 	}
@@ -427,6 +438,7 @@ func ensureSubscriptionColumns(db *sql.DB) error {
 	defer rows.Close()
 	hasRoutes := false
 	hasTokenEnc := false
+	hasNodeProtocols := false
 	for rows.Next() {
 		var cid, notnull, pk int
 		var name, ctype string
@@ -440,6 +452,9 @@ func ensureSubscriptionColumns(db *sql.DB) error {
 		if name == "token_enc" {
 			hasTokenEnc = true
 		}
+		if name == "node_protocols" {
+			hasNodeProtocols = true
+		}
 	}
 	if err = rows.Err(); err != nil {
 		return err
@@ -451,6 +466,11 @@ func ensureSubscriptionColumns(db *sql.DB) error {
 	}
 	if !hasTokenEnc {
 		if _, err = db.Exec(`ALTER TABLE subscriptions ADD COLUMN token_enc BLOB`); err != nil {
+			return err
+		}
+	}
+	if !hasNodeProtocols {
+		if _, err = db.Exec(`ALTER TABLE subscriptions ADD COLUMN node_protocols TEXT NOT NULL DEFAULT '{}'`); err != nil {
 			return err
 		}
 	}
@@ -479,11 +499,32 @@ func normalizeRoutes(r *model.SiteRoutes) {
 	normalizeRouteGroup(&r.ChatGPT)
 	normalizeRouteGroup(&r.Google)
 }
+func normalizeNodeProtocols(m *map[string][]string) {
+	if *m == nil {
+		*m = map[string][]string{}
+		return
+	}
+	for k, list := range *m {
+		if len(list) == 0 {
+			delete(*m, k)
+			continue
+		}
+		seen := map[string]bool{}
+		dedup := make([]string, 0, len(list))
+		for _, v := range list {
+			if !seen[v] {
+				seen[v] = true
+				dedup = append(dedup, v)
+			}
+		}
+		(*m)[k] = dedup
+	}
+}
 func (s *Store) scanSubscription(row interface{ Scan(...any) error }) (model.Subscription, string, error) {
 	var p model.Subscription
-	var nodes, protocols, routes string
+	var nodes, protocols, nodeProtocols, routes string
 	var tokenEnc []byte
-	err := row.Scan(&p.ID, &p.Name, &nodes, &protocols, &routes, &p.Enabled, &tokenEnc, &p.CreatedAt, &p.UpdatedAt)
+	err := row.Scan(&p.ID, &p.Name, &nodes, &protocols, &nodeProtocols, &routes, &p.Enabled, &tokenEnc, &p.CreatedAt, &p.UpdatedAt)
 	if err != nil {
 		return p, "", err
 	}
@@ -492,6 +533,11 @@ func (s *Store) scanSubscription(row interface{ Scan(...any) error }) (model.Sub
 	}
 	if err = json.Unmarshal([]byte(protocols), &p.Protocols); err != nil {
 		return p, "", err
+	}
+	if nodeProtocols != "" {
+		if err = json.Unmarshal([]byte(nodeProtocols), &p.NodeProtocols); err != nil {
+			return p, "", err
+		}
 	}
 	if routes != "" {
 		if err = json.Unmarshal([]byte(routes), &p.Routes); err != nil {
@@ -504,11 +550,12 @@ func (s *Store) scanSubscription(row interface{ Scan(...any) error }) (model.Sub
 			return p, "", err
 		}
 	}
+	normalizeNodeProtocols(&p.NodeProtocols)
 	normalizeRoutes(&p.Routes)
 	return p, token, nil
 }
 
-const subColumns = `id,name,node_ids,protocols,routes,enabled,token_enc,created_at,updated_at`
+const subColumns = `id,name,node_ids,protocols,node_protocols,routes,enabled,token_enc,created_at,updated_at`
 
 func (s *Store) subscriptions() ([]model.Subscription, []string, error) {
 	rows, err := s.db.Query(`SELECT ` + subColumns + ` FROM subscriptions ORDER BY created_at,id`)
@@ -539,6 +586,7 @@ func (s *Store) createSubscription(p model.Subscription) (model.Subscription, st
 	p.ID = RandomToken()[:16]
 	p.CreatedAt = time.Now().Unix()
 	p.UpdatedAt = p.CreatedAt
+	normalizeNodeProtocols(&p.NodeProtocols)
 	normalizeRoutes(&p.Routes)
 	token := RandomToken()
 	tokenEnc, err := s.seal(token)
@@ -547,16 +595,19 @@ func (s *Store) createSubscription(p model.Subscription) (model.Subscription, st
 	}
 	ids, _ := json.Marshal(p.NodeIDs)
 	protocols, _ := json.Marshal(p.Protocols)
+	nodeProtocols, _ := json.Marshal(p.NodeProtocols)
 	routes, _ := json.Marshal(p.Routes)
-	_, err = s.db.Exec(`INSERT INTO subscriptions(id,name,node_ids,protocols,routes,enabled,token_hash,token_enc,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)`, p.ID, p.Name, string(ids), string(protocols), string(routes), p.Enabled, hash(token), tokenEnc, p.CreatedAt, p.UpdatedAt)
+	_, err = s.db.Exec(`INSERT INTO subscriptions(id,name,node_ids,protocols,node_protocols,routes,enabled,token_hash,token_enc,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`, p.ID, p.Name, string(ids), string(protocols), string(nodeProtocols), string(routes), p.Enabled, hash(token), tokenEnc, p.CreatedAt, p.UpdatedAt)
 	return p, token, err
 }
 func (s *Store) updateSubscription(id string, p model.Subscription) (model.Subscription, string, error) {
+	normalizeNodeProtocols(&p.NodeProtocols)
 	normalizeRoutes(&p.Routes)
 	ids, _ := json.Marshal(p.NodeIDs)
 	protocols, _ := json.Marshal(p.Protocols)
+	nodeProtocols, _ := json.Marshal(p.NodeProtocols)
 	routes, _ := json.Marshal(p.Routes)
-	res, err := s.db.Exec(`UPDATE subscriptions SET name=?,node_ids=?,protocols=?,routes=?,enabled=?,updated_at=? WHERE id=?`, p.Name, string(ids), string(protocols), string(routes), p.Enabled, time.Now().Unix(), id)
+	res, err := s.db.Exec(`UPDATE subscriptions SET name=?,node_ids=?,protocols=?,node_protocols=?,routes=?,enabled=?,updated_at=? WHERE id=?`, p.Name, string(ids), string(protocols), string(nodeProtocols), string(routes), p.Enabled, time.Now().Unix(), id)
 	if err != nil {
 		return p, "", err
 	}

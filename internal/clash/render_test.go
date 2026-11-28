@@ -264,3 +264,74 @@ func TestGlobalDefaultsToRuleProxyAndStrictSiteGroupsIsolateNodes(t *testing.T) 
 		}
 	}
 }
+
+func TestPerNodeProtocolOverrides(t *testing.T) {
+	nodes := []model.Node{
+		{
+			ID: "n1", Name: "sg01", Enabled: true,
+			Endpoints: []model.Endpoint{
+				{ID: "hy2", Name: "HY2", Type: "hysteria2", Server: "198.51.100.1", Port: 24443, Password: "p1"},
+				{ID: "vless", Name: "VLESS", Type: "vless", Server: "198.51.100.1", Port: 443, UUID: "u1", PublicKey: "k1", SNI: "www.microsoft.com"},
+				{ID: "socks5", Name: "SOCKS5", Type: "socks5", Server: "198.51.100.1", Port: 1080, Username: "u", Password: "p"},
+			},
+		},
+		{
+			ID: "n2", Name: "us01", Enabled: true,
+			Endpoints: []model.Endpoint{
+				{ID: "hy2", Name: "HY2", Type: "hysteria2", Server: "198.51.100.2", Port: 443, Password: "p2"},
+				{ID: "vless", Name: "VLESS", Type: "vless", Server: "198.51.100.2", Port: 8443, UUID: "u2", PublicKey: "k2", SNI: "www.microsoft.com"},
+			},
+		},
+		{
+			ID: "n3", Name: "hy2-only", Enabled: true,
+			Endpoints: []model.Endpoint{
+				{ID: "hy2", Name: "HY2", Type: "hysteria2", Server: "198.51.100.3", Port: 443, Password: "p3"},
+			},
+		},
+	}
+
+	// 1) Default Protocols empty (allow all) + NodeProtocols override on n1 only.
+	raw, err := RenderSubscription(nodes, model.Subscription{
+		NodeIDs:       []string{"n1", "n2"},
+		NodeProtocols: map[string][]string{"n1": {"vless"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := parseYAML(t, raw)
+	gotNames := map[string]bool{}
+	for _, p := range cfg.Proxies {
+		gotNames[p["name"].(string)] = true
+	}
+	want1 := map[string]bool{"sg01 VLESS": true, "us01 Hysteria2": true, "us01 VLESS": true}
+	if !reflect.DeepEqual(gotNames, want1) {
+		t.Fatalf("case 1 proxies mismatch: got %v want %v", gotNames, want1)
+	}
+
+	// 2) Global Protocols=["vless"] + NodeProtocols={"n2": ["hysteria2"]} + custom Claude on n3 filtered to ["vless"] (empty -> REJECT).
+	raw2, err := RenderSubscription(nodes, model.Subscription{
+		NodeIDs:       []string{"n1", "n2"},
+		Protocols:     []string{"vless"},
+		NodeProtocols: map[string][]string{"n2": {"hysteria2"}, "n3": {"vless"}},
+		Routes: model.SiteRoutes{
+			Claude: model.RouteGroup{Custom: true, NodeIDs: []string{"n3"}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg2 := parseYAML(t, raw2)
+	gotNames2 := map[string]bool{}
+	for _, p := range cfg2.Proxies {
+		gotNames2[p["name"].(string)] = true
+	}
+	want2 := map[string]bool{"sg01 VLESS": true, "us01 Hysteria2": true}
+	if !reflect.DeepEqual(gotNames2, want2) {
+		t.Fatalf("case 2 proxies mismatch: got %v want %v", gotNames2, want2)
+	}
+	for _, g := range cfg2.Groups {
+		if g.Name == GroupClaude && !reflect.DeepEqual(g.Proxies, []string{"REJECT"}) {
+			t.Fatalf("custom Claude group with all endpoints filtered out must be [REJECT], got %v", g.Proxies)
+		}
+	}
+}

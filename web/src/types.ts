@@ -53,6 +53,7 @@ export interface Subscription {
   name: string;
   node_ids: string[];
   protocols: string[];
+  node_protocols: Record<string, string[]>;
   routes: SiteRoutes;
   enabled: boolean;
   url?: string;
@@ -61,7 +62,7 @@ export interface Subscription {
   updated_at: number;
 }
 
-export type SubscriptionInput = Pick<Subscription, 'name' | 'node_ids' | 'protocols' | 'routes' | 'enabled'>;
+export type SubscriptionInput = Pick<Subscription, 'name' | 'node_ids' | 'protocols' | 'node_protocols' | 'routes' | 'enabled'>;
 
 export interface OnboardingDefaults {
   public_url: string;

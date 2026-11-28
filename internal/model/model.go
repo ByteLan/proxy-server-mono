@@ -79,14 +79,15 @@ type SiteRoutes struct {
 }
 
 type Subscription struct {
-	ID        string     `json:"id"`
-	Name      string     `json:"name"`
-	NodeIDs   []string   `json:"node_ids"`
-	Protocols []string   `json:"protocols"`
-	Routes    SiteRoutes `json:"routes"`
-	Enabled   bool       `json:"enabled"`
-	URL       string     `json:"url,omitempty"`
-	HTTPURL   string     `json:"http_url,omitempty"`
-	CreatedAt int64      `json:"created_at"`
-	UpdatedAt int64      `json:"updated_at"`
+	ID            string              `json:"id"`
+	Name          string              `json:"name"`
+	NodeIDs       []string            `json:"node_ids"`
+	Protocols     []string            `json:"protocols"`
+	NodeProtocols map[string][]string `json:"node_protocols"`
+	Routes        SiteRoutes          `json:"routes"`
+	Enabled       bool                `json:"enabled"`
+	URL           string              `json:"url,omitempty"`
+	HTTPURL       string              `json:"http_url,omitempty"`
+	CreatedAt     int64               `json:"created_at"`
+	UpdatedAt     int64               `json:"updated_at"`
 }

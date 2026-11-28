@@ -183,8 +183,12 @@ func TestMissingKeyDoesNotOverwriteDatabase(t *testing.T) {
 }
 func TestInvalidSelectionAndEndpoints(t *testing.T) {
 	s := testServer(t, t.TempDir())
+	enroll(t, s, "n1", "192.0.2.1")
 	mustCode(t, s, "POST", "/api/admin/subscriptions", adminTestToken, model.Subscription{Name: "bad", NodeIDs: []string{"missing"}, Enabled: true}, 400)
 	mustCode(t, s, "POST", "/api/admin/subscriptions", adminTestToken, model.Subscription{Name: "bad-route", Routes: model.SiteRoutes{Claude: model.RouteGroup{Custom: true, NodeIDs: []string{"missing"}}}, Enabled: true}, 400)
+	mustCode(t, s, "POST", "/api/admin/subscriptions", adminTestToken, model.Subscription{Name: "bad-np-node", NodeIDs: []string{"n1"}, NodeProtocols: map[string][]string{"missing": {"vless"}}, Enabled: true}, 400)
+	mustCode(t, s, "POST", "/api/admin/subscriptions", adminTestToken, model.Subscription{Name: "bad-np-empty", NodeIDs: []string{"n1"}, NodeProtocols: map[string][]string{"n1": {}}, Enabled: true}, 400)
+	mustCode(t, s, "POST", "/api/admin/subscriptions", adminTestToken, model.Subscription{Name: "bad-np-proto", NodeIDs: []string{"n1"}, NodeProtocols: map[string][]string{"n1": {"wireguard"}}, Enabled: true}, 400)
 	mustCode(t, s, "POST", "/api/agent/register", enrollTestToken, model.RegisterRequest{ID: "node", Name: "bad", Endpoints: []model.Endpoint{{ID: "a", Type: "hysteria2", Server: "http://wrong", Port: 443, Password: "x"}}}, 400)
 }
 
@@ -215,6 +219,10 @@ func TestSiteRoutesPersistenceNodeDeletionAndLegacyMigration(t *testing.T) {
 	subReq := model.Subscription{
 		Name:    "split-ai",
 		NodeIDs: []string{"dirty-1"},
+		NodeProtocols: map[string][]string{
+			"dirty-1": {"hysteria2"},
+			"clean-1": {"hysteria2"},
+		},
 		Routes: model.SiteRoutes{
 			Claude:  model.RouteGroup{Custom: true, NodeIDs: []string{"clean-1"}},
 			ChatGPT: model.RouteGroup{Custom: true, NodeIDs: []string{"clean-2"}},
@@ -230,10 +238,32 @@ func TestSiteRoutesPersistenceNodeDeletionAndLegacyMigration(t *testing.T) {
 	if err := json.Unmarshal(raw, &created); err != nil {
 		t.Fatal(err)
 	}
+	wantCreatedNP := map[string][]string{"dirty-1": {"hysteria2"}, "clean-1": {"hysteria2"}}
+	if !reflect.DeepEqual(created.Subscription.NodeProtocols, wantCreatedNP) {
+		t.Fatalf("created NodeProtocols = %v, want %v", created.Subscription.NodeProtocols, wantCreatedNP)
+	}
 	subPath := strings.TrimPrefix(created.URL, "https://manager.example")
 
-	// Deleting clean-1 must NOT cause Claude to fall back to dirty-1; Custom stays true with empty NodeIDs -> REJECT only.
+	// Deleting clean-1 must NOT cause Claude to fall back to dirty-1; Custom stays true with empty NodeIDs -> REJECT only,
+	// and clean-1 must also be purged from NodeProtocols so subsequent PUT updates succeed.
 	mustCode(t, s, "DELETE", "/api/admin/nodes/clean-1", adminTestToken, nil, 204)
+
+	subsRaw := mustCode(t, s, "GET", "/api/admin/subscriptions", adminTestToken, nil, 200)
+	var subsList []model.Subscription
+	if err := json.Unmarshal(subsRaw, &subsList); err != nil {
+		t.Fatal(err)
+	}
+	var splitSub *model.Subscription
+	for i := range subsList {
+		if subsList[i].ID == created.Subscription.ID {
+			splitSub = &subsList[i]
+		}
+	}
+	wantPurgedNP := map[string][]string{"dirty-1": {"hysteria2"}}
+	if splitSub == nil || !reflect.DeepEqual(splitSub.NodeProtocols, wantPurgedNP) {
+		t.Fatalf("after deleting clean-1, NodeProtocols = %+v, want %v", splitSub, wantPurgedNP)
+	}
+	mustCode(t, s, "PUT", "/api/admin/subscriptions/"+created.Subscription.ID, adminTestToken, splitSub, 200)
 
 	yamlBytes := mustCode(t, s, "GET", subPath, "", nil, 200)
 	var parsed struct {

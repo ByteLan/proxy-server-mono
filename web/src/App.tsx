@@ -36,6 +36,23 @@ const normalizeRoutes = (routes?: Partial<SiteRoutes>): SiteRoutes => ({
   chatgpt: { custom: Boolean(routes?.chatgpt?.custom), node_ids: routes?.chatgpt?.custom ? [...(routes.chatgpt.node_ids || [])] : [] },
   google: { custom: Boolean(routes?.google?.custom), node_ids: routes?.google?.custom ? [...(routes.google.node_ids || [])] : [] },
 });
+const normalizeNodeProtocols = (raw?: Record<string, string[]>, allowedNodeIDs?: Set<string>): Record<string, string[]> => {
+  const out: Record<string, string[]> = {};
+  if (!raw) return out;
+  for (const [nodeID, list] of Object.entries(raw)) {
+    if (allowedNodeIDs && !allowedNodeIDs.has(nodeID)) continue;
+    const dedup = Array.from(new Set((list || []).filter(Boolean)));
+    if (dedup.length > 0) out[nodeID] = dedup;
+  }
+  return out;
+};
+const defaultSafeProtocolsForNode = (node: ProxyNode): string[] => {
+  const available = Array.from(new Set(node.endpoints.map((ep) => ep.type)));
+  const safe = ['hysteria2', 'vless'].filter((p) => available.includes(p));
+  if (safe.length > 0) return safe;
+  if (available.length > 0) return available;
+  return ['hysteria2', 'vless'];
+};
 const protocolLabel = (value: string) => protocolOptions.find((item) => item.value === value)?.label || value;
 const endpoint = (host: string, port: number) => `${host.includes(':') ? `[${host}]` : host}:${port}`;
 const formatTime = (seconds: number) => seconds ? new Date(seconds * 1000).toLocaleString('zh-CN', { hour12: false }) : '尚无心跳';
@@ -456,6 +473,7 @@ export default function App() {
   const [subName, setSubName] = useState('');
   const [subNodeIDs, setSubNodeIDs] = useState<string[]>([]);
   const [subProtocols, setSubProtocols] = useState<string[]>([]);
+  const [subNodeProtocols, setSubNodeProtocols] = useState<Record<string, string[]>>({});
   const [subRoutes, setSubRoutes] = useState<SiteRoutes>(emptyRoutes);
   const [subEnabled, setSubEnabled] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -519,8 +537,29 @@ export default function App() {
     setSubEditor(sub); setSubName(sub === 'new' ? '' : sub.name);
     setSubNodeIDs(sub === 'new' ? selectedIDs : sub.node_ids);
     setSubProtocols(sub === 'new' ? [] : sub.protocols);
+    setSubNodeProtocols(sub === 'new' ? {} : normalizeNodeProtocols(sub.node_protocols));
     setSubRoutes(sub === 'new' ? emptyRoutes() : normalizeRoutes(sub.routes));
     setSubEnabled(sub === 'new' || sub.enabled);
+  }
+  function setNodeCustomProtocols(node: ProxyNode, custom: boolean) {
+    setSubNodeProtocols((prev) => {
+      if (!custom) {
+        const next = { ...prev };
+        delete next[node.id];
+        return next;
+      }
+      if (Object.prototype.hasOwnProperty.call(prev, node.id)) return prev;
+      return {
+        ...prev,
+        [node.id]: subProtocols.length ? [...subProtocols] : defaultSafeProtocolsForNode(node),
+      };
+    });
+  }
+  function updateNodeProtocols(nodeID: string, protos: string[]) {
+    setSubNodeProtocols((prev) => ({
+      ...prev,
+      [nodeID]: Array.from(new Set(protos)),
+    }));
   }
   function setRouteCustom(key: keyof SiteRoutes, custom: boolean) {
     setSubRoutes((prev) => ({
@@ -542,13 +581,31 @@ export default function App() {
       setNodeEditor(null); Message.success('节点已更新'); await refresh();
     } catch (error) { handleError(error); } finally { setSaving(false); }
   }
+  const referencedSubNodes = useMemo(() => {
+    const idSet = new Set<string>(subNodeIDs);
+    for (const item of siteRouteMeta) {
+      const rg = subRoutes[item.key];
+      if (rg.custom) {
+        for (const id of rg.node_ids) idSet.add(id);
+      }
+    }
+    return nodes.filter((n) => idSet.has(n.id));
+  }, [nodes, subNodeIDs, subRoutes]);
+
   async function saveSub() {
     if (!subEditor || !subName.trim()) { Message.warning('请输入订阅名称。'); return; }
+    for (const node of referencedSubNodes) {
+      if (Object.prototype.hasOwnProperty.call(subNodeProtocols, node.id) && (subNodeProtocols[node.id] || []).length === 0) {
+        Message.warning(`请为节点「${node.name}」至少选择一种协议，或切回「跟随默认」。`);
+        return;
+      }
+    }
     setSaving(true);
     const body: SubscriptionInput = {
       name: subName.trim(),
       node_ids: subNodeIDs,
       protocols: subProtocols,
+      node_protocols: normalizeNodeProtocols(subNodeProtocols, new Set(referencedSubNodes.map((n) => n.id))),
       routes: normalizeRoutes(subRoutes),
       enabled: subEnabled,
     };
@@ -591,6 +648,7 @@ export default function App() {
           name: sub.name,
           node_ids: sub.node_ids,
           protocols: sub.protocols,
+          node_protocols: normalizeNodeProtocols(sub.node_protocols),
           routes: normalizeRoutes(sub.routes),
           enabled: !sub.enabled,
         }),
@@ -755,7 +813,25 @@ export default function App() {
         </Space>;
       },
     },
-    { title: '协议范围', width: 160, render: (_, sub) => <span className="muted">{sub.protocols.length ? sub.protocols.map(protocolLabel).join(' / ') : '全部协议'}</span> },
+    {
+      title: '协议范围',
+      width: 220,
+      render: (_, sub) => {
+        const customMap = normalizeNodeProtocols(sub.node_protocols);
+        const customEntries = Object.entries(customMap);
+        return <Space direction="vertical" size={4}>
+          <span className="muted">{sub.protocols.length ? sub.protocols.map(protocolLabel).join(' / ') : '默认全部协议'}</span>
+          {customEntries.length > 0 && (
+            <Space wrap size={4}>
+              {customEntries.map(([nid, protos]) => {
+                const nodeName = nodes.find((n) => n.id === nid)?.name || nid;
+                return <Tag key={nid} size="small" color="green">{nodeName}: {protos.map(protocolLabel).join(' / ')}</Tag>;
+              })}
+            </Space>
+          )}
+        </Space>;
+      },
+    },
     { title: '状态', width: 85, render: (_, sub) => <Switch aria-label={`${sub.enabled ? '停用' : '启用'}订阅 ${sub.name}`} checked={sub.enabled} loading={pendingSubIDs.includes(sub.id)} disabled={pendingSubIDs.includes(sub.id)} size="small" onChange={() => void toggleSub(sub)} /> },
     { title: '最后更新', width: 165, render: (_, sub) => <span className="muted">{formatTime(sub.updated_at)}</span> },
     { title: '操作', width: 300, fixed: 'right', render: (_, sub) => <Space size={1}><Button type="text" size="small" onClick={() => setLinkSub(sub)}>查看链接</Button><Button type="text" size="small" onClick={() => openSub(sub)}>编辑分流</Button><Button type="text" size="small" onClick={() => void previewSub(sub)}>预览</Button><Button type="text" size="small" onClick={() => confirmRotateSub(sub)}>重置链接</Button><Button type="text" status="danger" size="small" onClick={() => Modal.confirm({ title: `删除订阅「${sub.name}」？`, content: '订阅链接将失效，Clash Verge 将无法继续从这个链接更新。', okText: '删除订阅', okButtonProps: { status: 'danger' }, onOk: () => removeSub(sub) })}>删除</Button></Space> },
@@ -855,7 +931,7 @@ export default function App() {
                     <Table rowKey="id" columns={blockedColumns} data={filteredBlockedNodes} scroll={{ x: 1125 }} pagination={{ pageSize: 10, sizeCanChange: true, showTotal: true }} noDataElement={<Empty description={search ? '没有匹配的黑名单节点。' : '暂无黑名单节点。在「节点列表」中点击「屏蔽」可将节点移入此处。'} />} />
                   )
                 ) : (
-                  <Table rowKey="id" columns={subColumns} data={subscriptions} scroll={{ x: 1375 }} pagination={{ pageSize: 10, showTotal: true }} noDataElement={<Empty description="还没有订阅。创建订阅，选择要分发到 Clash Verge 的节点。" />} />
+                  <Table rowKey="id" columns={subColumns} data={subscriptions} scroll={{ x: 1435 }} pagination={{ pageSize: 10, showTotal: true }} noDataElement={<Empty description="还没有订阅。创建订阅，选择要分发到 Clash Verge 的节点。" />} />
                 )}
               </Spin>
               <div className="table-footer"><span><span className="tiny-dot green" /> 自动刷新 · 每 15 秒</span><span>{updatedAt ? `最后刷新 ${updatedAt}` : '正在连接管理服务'}</span></div>
@@ -878,8 +954,51 @@ export default function App() {
       <div className="node-picker">{nodes.length ? <Checkbox.Group value={subNodeIDs} onChange={(values) => setSubNodeIDs(values.map(String))}>{nodes.map((node) => <div className="node-option" key={node.id}><Checkbox value={node.id}>{node.name}</Checkbox><Space size={6}><Badge status={node.online ? 'success' : 'default'} text={node.online ? '在线' : '离线'} />{!node.enabled && <Tag size="small">已停用</Tag>}</Space></div>)}</Checkbox.Group> : <Empty description="暂无节点，可先保存空订阅，节点接入后再添加。" />}</div>
       <p className="helper">用于常规海外网站，且 Clash 切换到「全局」模式时默认复用此组同款节点（不再误走直连）。</p>
 
-      <label className="field-label field-spaced">协议范围</label>
-      <Select aria-label="协议范围" mode="multiple" placeholder="留空表示全部协议（节点内自动测速切换最快协议）" allowClear options={protocolOptions} value={subProtocols} onChange={setSubProtocols} style={{ width: '100%' }} />
+      <label className="field-label field-spaced">默认协议范围（未单独指定的节点均按此过滤）</label>
+      <Select aria-label="默认协议范围" mode="multiple" placeholder="留空表示全部协议（节点内自动测速切换最快协议）" allowClear options={protocolOptions} value={subProtocols} onChange={setSubProtocols} style={{ width: '100%' }} />
+
+      <label className="field-label field-spaced">单节点可用协议（可选 · 独立覆盖默认协议）</label>
+      <div className="route-box">
+        {referencedSubNodes.length === 0 ? (
+          <div className="route-row"><span className="muted">请先在上方勾选通用节点或在下方指定专属分流节点。</span></div>
+        ) : referencedSubNodes.map((node) => {
+          const hasCustom = Object.prototype.hasOwnProperty.call(subNodeProtocols, node.id);
+          const availableLabels = Array.from(new Set(node.endpoints.map((ep) => protocolLabel(ep.type)))).join(' / ');
+          return <div className="route-row" key={node.id}>
+            <div className="route-header">
+              <div>
+                <strong>{node.name}</strong>
+                <div className="muted">节点当前提供：{availableLabels || '暂无上报'}</div>
+              </div>
+              <Radio.Group
+                type="button"
+                size="mini"
+                value={hasCustom ? 'custom' : 'default'}
+                onChange={(val) => setNodeCustomProtocols(node, val === 'custom')}
+                options={[
+                  { label: '跟随默认', value: 'default' },
+                  { label: '独立指定', value: 'custom' },
+                ]}
+              />
+            </div>
+            {hasCustom && (
+              <div className="route-select">
+                <Select
+                  aria-label={`${node.name} 可用协议`}
+                  mode="multiple"
+                  allowClear
+                  placeholder="选择该节点在此订阅中允许导出的协议"
+                  options={protocolOptions}
+                  value={subNodeProtocols[node.id] || []}
+                  onChange={(vals) => updateNodeProtocols(node.id, vals.map(String))}
+                  style={{ width: '100%' }}
+                />
+              </div>
+            )}
+          </div>;
+        })}
+      </div>
+      <p className="helper">例如可单独将跨境节点限制为仅导出 Hysteria2 + VLESS/REALITY，同时保留其他节点使用全协议。</p>
 
       <label className="field-label field-spaced">专属纯净分流（纯自动测速 · 全挂自动 REJECT 禁止直连）</label>
       <div className="route-box">

@@ -467,6 +467,13 @@ func (s *Server) validSubscription(c *app.RequestContext, p *model.Subscription)
 	if p.Protocols == nil {
 		p.Protocols = []string{}
 	}
+	if p.NodeProtocols == nil {
+		p.NodeProtocols = map[string][]string{}
+	}
+	if len(p.NodeProtocols) > 1000 {
+		fail(c, 400, "invalid node_protocols selection")
+		return false
+	}
 	known := map[string]bool{"hysteria2": true, "vless": true, "socks5": true, "http": true, "https": true}
 	for _, v := range p.Protocols {
 		if !known[v] {
@@ -482,6 +489,29 @@ func (s *Server) validSubscription(c *app.RequestContext, p *model.Subscription)
 	ids := map[string]bool{}
 	for _, n := range nodes {
 		ids[n.ID] = true
+	}
+	for nid, protos := range p.NodeProtocols {
+		if !ids[nid] {
+			fail(c, 400, "node_protocols selection contains unknown node ID")
+			return false
+		}
+		if len(protos) == 0 || len(protos) > 16 {
+			fail(c, 400, "node_protocols entry must specify at least one protocol")
+			return false
+		}
+		seenProto := map[string]bool{}
+		dedup := make([]string, 0, len(protos))
+		for _, v := range protos {
+			if !known[v] {
+				fail(c, 400, "unsupported protocol")
+				return false
+			}
+			if !seenProto[v] {
+				seenProto[v] = true
+				dedup = append(dedup, v)
+			}
+		}
+		p.NodeProtocols[nid] = dedup
 	}
 	checkNodeSet := func(list []string, label string) bool {
 		if len(list) > 1000 {

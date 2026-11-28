@@ -150,9 +150,9 @@ func Render(nodes []model.Node, protocols []string) ([]byte, error) {
 
 // RenderSubscription builds mihomo / Clash Meta configuration for a subscription's general and dedicated site selections; it never opens a proxy listener.
 func RenderSubscription(nodes []model.Node, sub model.Subscription) ([]byte, error) {
-	filter := map[string]bool{}
+	defaultFilter := map[string]bool{}
 	for _, p := range sub.Protocols {
-		filter[p] = true
+		defaultFilter[p] = true
 	}
 	needed := map[string]bool{}
 	addNeeded := func(ids []string) {
@@ -188,8 +188,17 @@ func RenderSubscription(nodes []model.Node, sub model.Subscription) ([]byte, err
 		if !node.Enabled || !needed[node.ID] {
 			continue
 		}
+		nodeFilter := defaultFilter
+		hasFilter := len(defaultFilter) > 0
+		if customProtos, ok := sub.NodeProtocols[node.ID]; ok {
+			hasFilter = true
+			nodeFilter = map[string]bool{}
+			for _, p := range customProtos {
+				nodeFilter[p] = true
+			}
+		}
 		for _, e := range node.Endpoints {
-			if len(filter) > 0 && !filter[e.Type] {
+			if hasFilter && !nodeFilter[e.Type] {
 				continue
 			}
 			label := protocolDisplayLabel(e.Type)
